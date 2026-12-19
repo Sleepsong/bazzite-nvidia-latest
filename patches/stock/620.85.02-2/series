@@ -1,0 +1,22 @@
+# Patch stack that turns the NVIDIA release tag into the source stock
+# Bazzite builds its kmod-nvidia from. Applied top to bottom, before the fix.
+#
+# ublue-os/akmods (build_files/nvidia/build-kmod-nvidia.sh) first patches the
+# negativo17 source tarball with build_files/nvidia/patches/<kernel flavor>/,
+# then rpmbuild's %autosetup applies the spec's Patch0..Patch3.
+#
+# Columns:
+#   flavor  kernel flavor ublue applies the patch for: "ogc", or "any"
+#   mode    ublue = patch -p1 -F0                                   (akmods)
+#           rpm   = patch -p1 --fuzz=0 --no-backup-if-mismatch -f  (%autosetup -p1)
+#   sha256  of the file in this directory; checked before applying
+#   file    path relative to this directory
+#
+# flavor mode  sha256                                                            file
+ogc      ublue 703dabb099750a8dedf77c948be069fa37a90b1f40fd84080cd242aebff9fb76  ublue-ogc/0001-honor-rmdisablenoncontigalloc-in-the-pma-vidmem-path.patch
+ogc      ublue 868eabcf5a93de01ad34c82178b4320af3bb31386af58f6cd45789d1ae20abcb  ublue-ogc/0004-open-pci-sysfs-config-file-through-inits-root-on-linux-73.patch
+ogc      ublue 925a674736049c3535f8bac1d83cff0027ecd25357f701f689d22908beb910cb  ublue-ogc/0005-fix-duplicated-half-image-on-2heads1or-displays.patch
+any      rpm   20e9eb16c24b1aa7880a3e253e3dbe1eaa6e0dc7d61d56b3d9fe9fb6cd9faa7e  negativo17/Patch0-nvidia-Lock-the-PCIe-link-speed-of-Thunderbolt-attac.patch
+any      rpm   98a67e80d5e421a45d8895a41a9d08ae63f3ab96b9edd226dfc609b1fb2271ed  negativo17/Patch1-add-CEC-support-via-DP-to-HDMI-dongles.patch
+any      rpm   e624a03a6c4595591e0dd0cb8918ec98c4036ded5f48e5094be307f038cb91ce  negativo17/Patch2-fix-dp-add-Bigscreen-Beyond-VR-headset-to-WAR-databa.patch
+any      rpm   b1c0b58f62578564ec7fd634e0bb1510f1b998d59a7fb2f402f719ab4314fc1b  negativo17/Patch3-fix-dsc-use-VESA-DSC-1.1-RC-parameters-for-Bigscreen.patch

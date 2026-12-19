@@ -18,6 +18,13 @@
       "matchPackageNames": ["ghcr.io/ublue-os/bazzite"],
       "pinDigests": false
     },
+    // The base must stay on the moving :stable tag: CI pins it to the current
+    // digest on every run, and the daily schedule picks up new Bazzite builds.
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ghcr.io/ublue-os/bazzite-nvidia-open"],
+      "pinDigests": false
+    },
     {
       "enabled": false,
       "matchUpdateTypes": ["digest", "pinDigest", "pin"],

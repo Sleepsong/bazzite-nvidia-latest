@@ -1,0 +1,88 @@
+From 38c5b5c28b2a6253d6ebf36c2be6efeec73e9d1c Mon Sep 17 00:00:00 2001
+From: Simone Caronni <negativo17@gmail.com>
+Date: Tue, 24 Nov 2026 12:04:17 +0100
+Subject: [PATCH] nvidia: Lock the PCIe link speed of Thunderbolt attached GPUs
+
+Based on a patch by Antheas Kapenekakis.
+---
+ kernel-open/nvidia/nv-pci.c      | 47 ++++++++++++++++++++++++++++++++
+ kernel-open/nvidia/nvidia.Kbuild |  1 +
+ 2 files changed, 48 insertions(+)
+
+diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+index ccc2bcf..2771331 100644
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -57,6 +57,51 @@
+ 
+ extern int NVreg_ExcludeAllGpus;
+ 
++#ifndef PCI_EXP_LNKCTL2_HASD
++#define PCI_EXP_LNKCTL2_HASD 0x0020
++#endif
++
++/*
++ * Link speed changes initiated by the GPU can take the link down behind some
++ * Thunderbolt bridges. Disable them on both ends before GSP starts.
++ */
++static void
++nv_pci_lock_link_speed(
++    nv_state_t *nv,
++    struct pci_dev *pci_dev
++)
++{
++    struct pci_dev *upstream = pci_upstream_bridge(pci_dev);
++#if NV_IS_EXPORT_SYMBOL_GPL_pcie_set_target_speed
++    enum pci_bus_speed speed, gpu_speed;
++    int ret;
++#endif
++
++    if ((upstream == NULL) || !pci_is_thunderbolt_attached(pci_dev))
++        return;
++
++    pcie_capability_set_word(pci_dev, PCI_EXP_LNKCTL2, PCI_EXP_LNKCTL2_HASD);
++    pcie_capability_set_word(upstream, PCI_EXP_LNKCTL2, PCI_EXP_LNKCTL2_HASD);
++
++#if NV_IS_EXPORT_SYMBOL_GPL_pcie_set_target_speed
++    /* The GPU can no longer raise a lower link speed, retrain from the bridge. */
++    speed = pcie_get_speed_cap(upstream);
++    gpu_speed = pcie_get_speed_cap(pci_dev);
++    if (gpu_speed < speed)
++        speed = gpu_speed;
++
++    if (speed == PCI_SPEED_UNKNOWN)
++        return;
++
++    ret = pcie_set_target_speed(upstream, speed, true);
++    if (ret != 0)
++    {
++        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                      "Failed to retrain the PCIe link (%d)\n", ret);
++    }
++#endif
++}
++
+ static void
+ nv_check_and_exclude_gpu(
+     nvidia_stack_t *sp,
+@@ -1441,6 +1486,8 @@ nv_pci_probe_body
+     }
+     UNLOCK_NV_LINUX_DEVICES();
+ 
++    nv_pci_lock_link_speed(nv, pci_dev);
++
+     if (nvl->init_on_probe && !(nv->flags & NV_FLAG_EXCLUDE))
+     {
+         int ret;
+diff --git a/kernel-open/nvidia/nvidia.Kbuild b/kernel-open/nvidia/nvidia.Kbuild
+index e1e33a5..4a7aff2 100644
+--- a/kernel-open/nvidia/nvidia.Kbuild
++++ b/kernel-open/nvidia/nvidia.Kbuild
+@@ -224,6 +224,7 @@ NV_CONFTEST_SYMBOL_COMPILE_TESTS += follow_pte_arg_vma
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += dma_buf_ops_attach_has_arg_dev
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_follow_pfnmap_start
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_pci_ats_supported
++NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_pcie_set_target_speed
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += ecc_digits_from_bytes
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_set_memory_encrypted
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_set_memory_decrypted
