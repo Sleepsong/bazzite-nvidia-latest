@@ -100,8 +100,18 @@ build $target_image=image_name $tag=default_tag:
 
     BUILD_ARGS=()
     LABELS=()
+
+    # Optional: build from a specific (digest-pinned) base image. CI sets this
+    # so both Containerfile stages use the same Bazzite build, and records it
+    # so the next scheduled run can tell whether the base has changed.
+    if [[ -n "${BASE_IMAGE:-}" ]]; then
+        BUILD_ARGS+=("--build-arg" "BASE_IMAGE=${BASE_IMAGE}")
+        LABELS+=("--label" "io.github.bazzite-nvidia-fix.base-image=${BASE_IMAGE}")
+    fi
+
     if [[ -z "$(git status -s)" ]]; then
         GIT_SHA=$(git rev-parse --short HEAD)
+        LABELS+=("--label" "org.opencontainers.image.revision=$(git rev-parse HEAD)")
         LABELS+=("--label" "io.artifacthub.package.readme-url=https://raw.githubusercontent.com/{{ repo_organization }}/{{ image_name }}/${GIT_SHA}/README.md")
         LABELS+=("--label" "org.opencontainers.image.documentation=https://raw.githubusercontent.com/{{ repo_organization }}/{{ image_name }}/${GIT_SHA}/README.md")
         LABELS+=("--label" "org.opencontainers.image.source=https://github.com/{{ repo_organization }}/{{ image_name }}/blob/${GIT_SHA}/Containerfile")

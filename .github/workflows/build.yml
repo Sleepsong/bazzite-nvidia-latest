@@ -15,20 +15,86 @@ on:
 
 env:
   IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}"  # do not edit
+  # The image this one is built from. Each run pins it to its current digest,
+  # so a new Bazzite :stable is picked up by the daily schedule.
+  BASE_IMAGE_REF: "ghcr.io/ublue-os/bazzite-nvidia-open:stable"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref || github.run_id }}-${{ inputs.brand_name}}-${{ inputs.stream_name }}
   cancel-in-progress: true
 
 jobs:
+  check:
+    name: Check base image
+    runs-on: ubuntu-26.04
+
+    permissions:
+      contents: read
+      packages: read
+
+    outputs:
+      base_image: ${{ steps.base.outputs.base_image }}
+      build: ${{ steps.decide.outputs.build }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Resolve base image
+        id: base
+        run: |
+          set -euo pipefail
+          inspect="$(skopeo inspect --no-tags "docker://${BASE_IMAGE_REF}")"
+          digest="$(jq -r .Digest <<< "${inspect}")"
+          base_image="${BASE_IMAGE_REF%:*}@${digest}"
+          echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Base image"
+            echo "- \`${BASE_IMAGE_REF}\` is \`${digest}\`"
+            echo "- version \`$(jq -r '.Labels["org.opencontainers.image.version"]' <<< "${inspect}")\`, ostree.linux label \`$(jq -r '.Labels["ostree.linux"]' <<< "${inspect}")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Scheduled runs only rebuild when Bazzite published a new base or this
+      # repository changed since the image was last pushed.
+      - name: Decide whether to build
+        id: decide
+        env:
+          BASE_IMAGE: ${{ steps.base.outputs.base_image }}
+          EVENT_NAME: ${{ github.event_name }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          build=true
+          if [[ "${EVENT_NAME}" == "schedule" ]]; then
+            image_name="$(sed -n 's/^IMAGE_NAME=//p' image-template.env | tr -d '"')"
+            default_tag="$(sed -n 's/^DEFAULT_TAG=//p' image-template.env | tr -d '"')"
+            published="${IMAGE_REGISTRY,,}/${image_name,,}:${default_tag}"
+            if labels="$(skopeo inspect --no-tags --creds "${REGISTRY_USER}:${REGISTRY_TOKEN}" "docker://${published}" | jq -c .Labels)"; then
+              if [[ "$(jq -r '.["io.github.bazzite-nvidia-fix.base-image"] // ""' <<< "${labels}")" == "${BASE_IMAGE}" &&
+                    "$(jq -r '.["org.opencontainers.image.revision"] // ""' <<< "${labels}")" == "${GITHUB_SHA}" ]]; then
+                build=false
+                echo "Nothing changed since \`${published}\` was built; skipping the build." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+          echo "build=${build}" >> "$GITHUB_OUTPUT"
+
   build_push:
     name: Build and push image
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-26.04
 
     permissions:
       contents: read
       packages: write
       id-token: write
+
+    env:
+      # Read by `just build`: both Containerfile stages use this exact base.
+      BASE_IMAGE: ${{ needs.check.outputs.base_image }}
+      SIGNING_SECRET_SET: ${{ secrets.SIGNING_SECRET != '' }}
 
     steps:
       # These stage versions are pinned by https://github.com/renovatebot/renovate
@@ -73,6 +139,17 @@ jobs:
           just build \
             ${IMAGE_NAME} \
             ${DEFAULT_TAG}
+
+      # What was built (kernel, driver, patch sets, whether the fix applied),
+      # plus warnings when upstream moved. Never fails the build.
+      - name: Build summary and upstream check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          podman run --rm --entrypoint cat "${IMAGE_NAME}:${DEFAULT_TAG}" \
+            /usr/share/bazzite-nvidia-fix/build-info.env | tee "${RUNNER_TEMP}/build-info.env"
+          scripts/check-upstream.sh "${RUNNER_TEMP}/build-info.env" >> "$GITHUB_STEP_SUMMARY"
 
       # https://github.com/coreos/chunkah for more info
       - name: Rechunk with Chunkah
@@ -132,16 +209,18 @@ jobs:
       # your project for others to consume. You will need to create a public and private key
       # using Cosign and save the private key as a repository secret in Github for this workflow
       # to consume. For more details, review the image signing section of the README.
+      # Without a SIGNING_SECRET the image is pushed unsigned (rebase with
+      # ostree-unverified-registry:, see README).
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && env.SIGNING_SECRET_SET == 'true'
         with:
           # be careful when upgrading major versions
           cosign-release: 'v3.1.5'
 
       - name: Sign container image
         id: sign-image
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && env.SIGNING_SECRET_SET == 'true'
         env:
           COSIGN_EXPERIMENTAL: false
           COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
@@ -152,3 +231,7 @@ jobs:
           # use old bundle format, so we can use newer cosign 3.X.X instead of 2.X.X
           cosign sign -y --new-bundle-format=false --use-signing-config=false --key env://COSIGN_PRIVATE_KEY ${IMAGE_REGISTRY}/${IMAGE_NAME}@${DIGEST}
 
+      - name: Note unsigned image
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && env.SIGNING_SECRET_SET != 'true'
+        run: |
+          echo "::warning::SIGNING_SECRET is not set, so ${IMAGE_REGISTRY}/${IMAGE_NAME} was pushed unsigned. Rebase with ostree-unverified-registry: (see README)."
