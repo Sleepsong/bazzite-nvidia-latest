@@ -115,7 +115,7 @@ endgroup
 group "Install build dependencies (builder stage only, not shipped)"
 
 rpm -qa --qf '%{NEVRA}\n' | LC_ALL=C sort > "${WORK}/rpms-before"
-BUILD_DEPS=(gcc gcc-c++ make elfutils-libelf-devel patch git-core xz zstd kmod jq)
+BUILD_DEPS=(gcc gcc-c++ make binutils elfutils-libelf-devel patch git-core xz zstd kmod jq)
 dnf5 -y install --setopt=install_weak_deps=False "${BUILD_DEPS[@]}"
 endgroup
 
@@ -271,8 +271,14 @@ for stock in "${STOCK_KOS[@]}"; do
     base="$(basename "${stock}")"
     name="${base%%.ko*}"
     ext="${base#"${name}".ko}"
-    built="${SRC}/kernel-open/${name}.ko"
-    [[ -f "${built}" ]] || die "no rebuilt module for stock ${base}"
+    [[ -f "${SRC}/kernel-open/${name}.ko" ]] || die "no rebuilt module for stock ${base}"
+    # Stock kmod-nvidia installs the modules executable, so rpmbuild's
+    # brp-strip runs "strip -g" on them. Do the same: debug info would make
+    # each module several times larger, and the initramfs with it.
+    built="${WORK}/stripped/${name}.ko"
+    mkdir -p "${WORK}/stripped"
+    cp "${SRC}/kernel-open/${name}.ko" "${built}"
+    strip --strip-debug "${built}"
     dest="${OUT}/rootfs${stock}"
     mkdir -p "$(dirname "${dest}")"
     case "${ext}" in
@@ -291,7 +297,13 @@ for stock in "${STOCK_KOS[@]}"; do
     [[ "${vermagic}" == "${STOCK_VERMAGIC}" ]] ||
         die "${base}: vermagic '${vermagic}' differs from stock '${STOCK_VERMAGIC}'"
     signer="$(modinfo -F signer "${dest}" || true)"
-    log "${base}: version ${version}; vermagic ${vermagic}; signer ${signer:-none (Secure Boot is off on the target)}; $(stat -c %s "${stock}") -> $(stat -c %s "${dest}") bytes"
+    stock_size="$(stat -c %s "${stock}")"
+    size="$(stat -c %s "${dest}")"
+    log "${base}: version ${version}; vermagic ${vermagic}; signer ${signer:-none (Secure Boot is off on the target)}; ${stock_size} -> ${size} bytes"
+    # The fix changes a few lines, so the size should stay close to stock.
+    if ((size * 4 > stock_size * 5 || size * 5 < stock_size * 4)); then
+        echo "::warning::${base} is ${size} bytes; stock is ${stock_size}. Check how it was built and stripped."
+    fi
     MODULES+=("${stock}")
 done
 
