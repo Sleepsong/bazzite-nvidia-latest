@@ -41,9 +41,21 @@ KVER="${KDIRS[0]}"
 MODDIR="/usr/lib/modules/${KVER}"
 log "Kernel: ${KVER}"
 
-KCORE="$(rpm -q --whatprovides "kernel-core-uname-r = ${KVER}" | head -n1)" ||
-    die "no package provides kernel-core-uname-r = ${KVER}"
-log "Kernel package: ${KCORE}"
+# rpm -q --whatprovides takes a capability name, not "name = version", so list
+# every kernel core package and keep the one whose provides name this kernel.
+KCORE=""
+mapfile -t KCANDIDATES < <(rpm -q --whatprovides kernel-core-uname-r \
+    --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' 2> /dev/null || true)
+for pkg in "${KCANDIDATES[@]}"; do
+    provides="$(rpm -q --provides "${pkg}")"
+    if grep -Fxq "kernel-core-uname-r = ${KVER}" <<< "${provides}"; then
+        [[ -z "${KCORE}" ]] || die "more than one package provides kernel-core-uname-r = ${KVER}: ${KCORE} ${pkg}"
+        KCORE="${pkg}"
+    fi
+done
+[[ -n "${KCORE}" ]] ||
+    die "no package provides kernel-core-uname-r = ${KVER} (kernel core packages: ${KCANDIDATES[*]:-none})"
+log "Kernel package: ${KCORE} (owner of vmlinuz: $(rpm -qf "${MODDIR}/vmlinuz" 2> /dev/null || echo none))"
 rpm -qi "${KCORE}"
 KREL="$(rpm -q --qf '%{RELEASE}' "${KCORE}")"
 KVENDOR="$(rpm -q --qf '%{VENDOR}' "${KCORE}")"
