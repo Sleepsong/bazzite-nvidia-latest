@@ -1,357 +1,157 @@
-# image-template
+# bazzite-nvidia-latest
 
-This repository is meant to be a template for building your own custom [bootc](https://github.com/bootc-dev/bootc) image. This template is the recommended way to make customizations to any image published by the Universal Blue Project.
+Stock [Bazzite](https://bazzite.gg) NVIDIA (open), `ghcr.io/ublue-os/bazzite-nvidia-open:stable`,
+with one change: the NVIDIA open kernel modules are rebuilt to include
+[NVIDIA/open-gpu-kernel-modules#1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542),
+the fix for the 620-series desktop freeze in
+[#1540](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1540)
+(`intermapRegisterDmaMapping: Failed to insert new mapping node`, then a corrupted
+`DevMemoryTable` and a `btreeUnlink` fault or a freeze).
 
-# Community
+This is a **stopgap** until NVIDIA or Bazzite ships the fix. See [Exit plan](#exit-plan).
 
-If you have questions about this template after following the instructions, try the following spaces:
-- [Universal Blue Forums](https://universal-blue.discourse.group/)
-- [Universal Blue Discord](https://discord.gg/8RZGC3uFzA)
-- [bootc discussion forums](https://github.com/bootc-dev/bootc/discussions) - This is not an Universal Blue managed space, but is an excellent resource if you run into issues with building bootc images.
+Image: `ghcr.io/sleepsong/bazzite-nvidia-latest:latest`, rebuilt daily when Bazzite publishes a new `:stable`.
 
-# How to Use
+## What is different from stock
 
-To get started on your first bootc image, simply read and follow the steps in the next few headings.
-If you prefer instructions in video form, TesterTech created an excellent tutorial, embedded below.
+Only these files:
 
-[![Video Tutorial](https://img.youtube.com/vi/IxBl11Zmq5w/0.jpg)](https://www.youtube.com/watch?v=IxBl11Zmq5wE)
+| Path | Change |
+|---|---|
+| `/usr/lib/modules/<kernel>/extra/nvidia/nvidia{,-drm,-modeset,-uvm,-peermem}.ko.xz` | rebuilt with the fix |
+| `/usr/lib/modules/<kernel>/modules.*` | refreshed by `depmod` |
+| `/usr/lib/modules/<kernel>/initramfs.img` | regenerated with Bazzite's own dracut flags if it contains the NVIDIA modules (Bazzite's does, via `99-nvidia.conf`) |
+| `/usr/share/bazzite-nvidia-fix/build-info.env` | new: what was built (kernel, driver, patch sets, fix status) |
 
-## Step 0: Prerequisites
+The userspace driver, GSP firmware and every package are the stock ones.
 
-These steps assume you have the following:
-- A Github Account
-- A machine running a bootc image (e.g. Bazzite, Bluefin, Aurora, or Fedora Atomic)
-- Experience installing and using CLI programs
+## How the build works
 
-## Step 1: Preparing the Template
+`Containerfile` has two stages, both `FROM` the same digest-pinned base image:
 
-### Step 1a: Copying the Template
+1. **builder** (`build_files/build-modules.sh`). Nothing from this stage ships except the finished modules.
+   - Reads the kernel, its flavor and the `kmod-nvidia` version and release from the base image. Nothing is hardcoded.
+   - Gets the matching kernel headers: the image's own `kernel-devel` if present, otherwise the exact one from the OGC kernel artifact, the Fedora repos or Koji.
+   - Proves the headers match the shipped kernel: the same `.config` and the same CRC for every exported symbol.
+   - Clones NVIDIA's release tag and checks the commit. Applies the **same patches stock Bazzite builds with** ([patches/README.md](patches/README.md)), then the fix:
+     - applies cleanly: applied;
+     - already in the source: logged as "no longer needed" and skipped;
+     - neither: the build fails.
+   - Builds with `make modules` and compresses each module the way the stock one is.
+   - Checks every module: version = the shipped driver, `vermagic` = the shipped kernel, the same as stock.
+2. **final** (`build_files/build.sh`).
+   - Replaces each stock module with the rebuilt one and runs `depmod`. The build fails if a module needs a symbol the kernel doesn't export.
+   - Regenerates the initramfs, then checks it holds the rebuilt modules byte for byte.
+   - Runs `bootc container lint`.
 
-Select `Use this Template` on this page. You can set the name and description of your repository to whatever you would like, but all other settings should be left untouched.
+`.github/workflows/build.yml` runs on push to `main`, by hand and daily at 10:05 UTC. A scheduled run skips the build when neither the base image nor this repository changed. The job summary shows what was built. It also warns when upstream moves:
+- ublue's or negativo17's NVIDIA patches changed;
+- #1542 merged;
+- the fix is already present.
 
-Once you have finished copying the template, you need to enable the Github Actions workflows for your new repository.
-To enable the workflows, go to the `Actions` tab of the new repository and click the button to enable workflows.
+**Secure Boot is off on the target PC, so the modules are not signed.** If you turn Secure Boot on, add module signing first: the kernel won't load these modules otherwise.
 
-### Step 1b: Cloning the New Repository
+## One-time setup
 
-Here I will defer to the much superior GitHub documentation on the matter. You can use whichever method is easiest.
-[GitHub Documentation](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository)
+1. **Settings → Actions → General → Workflow permissions → Read and write.**
+2. Signing (optional, recommended). On your own machine:
+   ```bash
+   COSIGN_PASSWORD="" cosign generate-key-pair
+   ```
+   - Add the **contents of `cosign.key`** as the repository secret **`SIGNING_SECRET`** (Settings → Secrets and variables → Actions).
+   - Commit **`cosign.pub`** to the repository root. `cosign.key` is git-ignored: never commit it or paste it anywhere.
+   - Without the secret the workflow still builds and pushes, and warns that the image is unsigned.
+3. Merge to `main`, or run the workflow by hand: **Actions → Build container image → Run workflow**.
+4. After the first successful push: **Your profile → Packages → bazzite-nvidia-latest → Package settings → Change visibility → Public**. Otherwise rpm-ostree needs registry credentials.
 
-Once you have the repository on your local drive, proceed to the next step.
+## Rollout on the PC
 
-## Step 2: Initial Setup
+1. Keep the known-good 615 image (`45.20261105`) as a fallback:
+   ```bash
+   rpm-ostree status
+   sudo ostree admin pin <index of the 45.20261105 deployment>
+   df -h /sysroot      # each deployment needs about 10 GB
+   ```
+   If space is tight, unpin the old stock 620 deployment (`sudo ostree admin pin --unpin <index>`): this image replaces it.
+2. Rebase and reboot. Unsigned (no `SIGNING_SECRET`), or signed but without the policy below:
+   ```bash
+   sudo rpm-ostree rebase ostree-unverified-registry:ghcr.io/sleepsong/bazzite-nvidia-latest:latest
+   systemctl reboot
+   ```
+   Signed, after installing `cosign.pub` as a trusted key for this image:
+   ```bash
+   sudo install -m 0644 cosign.pub /etc/pki/containers/bazzite-nvidia-latest.pub
+   sudo tee /etc/containers/registries.d/bazzite-nvidia-latest.yaml << 'EOF'
+   docker:
+     ghcr.io/sleepsong/bazzite-nvidia-latest:
+       use-sigstore-attachments: true
+   EOF
+   sudo cp /etc/containers/policy.json /etc/containers/policy.json.bak
+   jq '.transports.docker["ghcr.io/sleepsong/bazzite-nvidia-latest"] = [{"type": "sigstoreSigned", "keyPath": "/etc/pki/containers/bazzite-nvidia-latest.pub", "signedIdentity": {"type": "matchRepository"}}]' \
+     /etc/containers/policy.json.bak | sudo tee /etc/containers/policy.json > /dev/null
+   sudo rpm-ostree rebase ostree-image-signed:docker://ghcr.io/sleepsong/bazzite-nvidia-latest:latest
+   systemctl reboot
+   ```
+3. Verify:
+   ```bash
+   cat /usr/share/bazzite-nvidia-fix/build-info.env    # FIX_STATUS=applied
+   cat /proc/driver/nvidia/version                     # the 620.x driver
+   modinfo nvidia | grep -E '^(version|signer|vermagic)'
+   journalctl -k -b | grep -iE 'nvidia|module verification|taint'
+   nvidia-smi
+   ```
+   - `modinfo` should show **no `signer` line**: stock modules carry the Universal Blue key, the rebuilt ones are unsigned.
+   - Expect one `module verification failed: signature and/or required key missing - tainting kernel` line. With Secure Boot off that's harmless.
+   - There must be no version-mismatch errors (`API mismatch`, `disagrees about version of symbol`).
+4. Stress test: play the games that froze before (Overwatch, Marvel Rivals) until VRAM is nearly full, then run:
+   ```bash
+   journalctl -k -b | grep -E 'intermap|gpu_vaspace|btree|Oops|BUG:|Xid'
+   ```
+   **Success**: `Failed to insert new mapping node` lines may still appear, but there's no Oops, no `btreeUnlink` fault and no freeze.
+5. If anything goes wrong, pick the pinned 615 entry in the boot menu, or run `sudo rpm-ostree rollback`.
 
-### Step 2a: Creating a Cosign Key
+Out of scope: the Vodka `Xid 109 CTX SWITCH TIMEOUT` / `0x887A0005` crash is a separate bug and this image does not change it.
 
-Container signing is important for end-user security and is enabled on all Universal Blue images. By default the image builds *will fail* if you don't.
+## When the build stops
 
-First, install the [cosign CLI tool](https://edu.chainguard.dev/open-source/sigstore/cosign/how-to-install-cosign/#installing-cosign-with-the-cosign-binary)
-With the cosign tool installed, run inside your repo folder:
+- **`no vendored stock patch set for nvidia-kmod <ver>-<rel>`**: Bazzite moved to a new driver. Add its patch set with `scripts/new-stock-patchset.sh` ([patches/README.md](patches/README.md)). The last good image stays published meanwhile.
+- **The fix neither applies nor is present**: NVIDIA changed `mapping_list.c`. Refresh `patches/fix/` from the PR, or from a backport for that version.
+- **`kernel-devel ... differs from the shipped kernel`**: the headers found don't belong to the shipped kernel. Don't work around this: modules built against them could fail to load.
+
+The workflow log of each run lists the kernel package (`rpm -qi`), the `kmod-nvidia` release, every patch applied and every package installed in the builder stage.
+
+## Exit plan
+
+Watch [#1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542), [#1540](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1540), NVIDIA's driver release notes and [ublue-os/bazzite#6398](https://github.com/ublue-os/bazzite/issues/6398). The job summary also says when the fix is already in the driver Bazzite ships (`FIX_STATUS=already-present`). Once it is:
 
 ```bash
-COSIGN_PASSWORD="" cosign generate-key-pair
+sudo rpm-ostree rebase ostree-image-signed:docker://ghcr.io/ublue-os/bazzite-nvidia-open:stable
 ```
 
-The signing key will be used in GitHub Actions and will not work if it is password protected.
+Then unpin the old deployments, remove the policy files from step 2 if you added them, and archive this repository.
 
-> [!WARNING]
-> Be careful to *never* accidentally commit `cosign.key` into your git repo. If this key goes out to the public, the security of your repository is compromised.
+## Everything the build pulls
 
-Next, you need to add the key to GitHub. This makes use of GitHub's secret signing system.
+Container images:
+- `ghcr.io/ublue-os/bazzite-nvidia-open:stable`, pinned to its digest for each run (base of both stages);
+- `quay.io/coreos/chunkah:latest` (rechunking, from the template).
 
-<details>
-    <summary>Using the Github Web Interface (preferred)</summary>
+Packages, builder stage only, not shipped:
+- `gcc`, `gcc-c++`, `make`, `elfutils-libelf-devel`, `patch`, `git-core`, `xz`, `zstd`, `kmod`, `jq`, with whatever dependencies dnf resolves. The log prints the exact list.
+- `kernel-devel` for the shipped kernel, only if the base image lacks it. It comes from `ghcr.io/opengamingcollective/kernel-packages-fedora` for OGC kernels, or from the Fedora repos or Koji for Fedora kernels.
 
-Go to your repository settings, under `Secrets and Variables` -> `Actions`
-![image](https://user-images.githubusercontent.com/1264109/216735595-0ecf1b66-b9ee-439e-87d7-c8cc43c2110a.png)
-Add a new secret and name it `SIGNING_SECRET`, then paste the contents of `cosign.key` into the secret and save it. Make sure it's the .key file and not the .pub file. Once done, it should look like this:
-![image](https://user-images.githubusercontent.com/1264109/216735690-2d19271f-cee2-45ac-a039-23e6a4c16b34.png)
-</details>
-<details>
-<summary>Using the Github CLI</summary>
+Source fetched at build time:
+- `https://github.com/NVIDIA/open-gpu-kernel-modules` at the driver's release tag, checked against the commit in `patches/stock/*/source.env`.
 
-If you have the `github-cli` installed, run:
+Vendored in this repository: everything in `patches/` (see [patches/README.md](patches/README.md)).
 
-```bash
-gh secret set SIGNING_SECRET < cosign.key
-```
-</details>
+GitHub Actions, as in the template, pinned by commit:
+- `actions/checkout`
+- `ublue-os/remove-unwanted-software`
+- `extractions/setup-just`
+- `docker/login-action`
+- `sigstore/cosign-installer`
 
-### Step 2b: Choosing Your Base Image
+## Template
 
-To choose a base image, simply modify the line in the container file starting with `FROM`. This will be the image your image derives from, and is your starting point for modifications.
-For a base image, you can choose any of the Universal Blue images or start from a Fedora Atomic system. Below this paragraph is a dropdown with a non-exhaustive list of potential base images.
-
-<details>
-    <summary>Base Images</summary>
-
-- Bazzite: `ghcr.io/ublue-os/bazzite:stable`
-- Aurora: `ghcr.io/ublue-os/aurora:stable`
-- Bluefin: `ghcr.io/ublue-os/bluefin:stable`
-- Universal Blue Silverblue: `ghcr.io/ublue-os/silverblue-main:latest`
-- Universal Blue Kinoite: `ghcr.io/ublue-os/kinoite-main:latest`
-- Fedora: `quay.io/fedora/fedora-bootc:44`
-
-You can find more Universal Blue images on the [packages page](https://github.com/orgs/ublue-os/packages).
-</details>
-
-If you don't know which image to pick, choosing the one your system is currently on is the best bet for a smooth transition. To find out what image your system currently uses, run the following command:
-```bash
-sudo bootc status
-```
-This will show you all the info you need to know about your current image. The image you are currently on is displayed after `Booted image:`. Paste that information after the `FROM` statement in the Containerfile to set it as your base image.
-
-### Adding NVIDIA drivers
-
-The standalone `base-nvidia`, `silverblue-nvidia`, and `kinoite-nvidia` images have been retired following [ublue-os/main#927](https://github.com/ublue-os/main/issues/927). To add NVIDIA drivers to your own image, use the installer included in [akmods](https://github.com/ublue-os/akmods).
-
-For Silverblue on Fedora 44, keep the `ctx` stage in your `Containerfile` and replace the default Bazzite `FROM` line with:
-
-```dockerfile
-FROM ghcr.io/ublue-os/akmods-nvidia-open:main-44 AS nvidia-akmods
-FROM ghcr.io/ublue-os/silverblue-main:44
-```
-
-Add the NVIDIA RPM mount to the existing `RUN` instruction:
-
-```dockerfile
-RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
-    --mount=type=cache,dst=/var/cache \
-    --mount=type=cache,dst=/var/log \
-    --mount=type=tmpfs,dst=/tmp \
-    --mount=type=bind,from=nvidia-akmods,source=/rpms,target=/tmp/akmods-rpms \
-    /ctx/build.sh
-```
-
-Then add this to the end of `build_files/build.sh` to install the drivers and rebuild the initramfs:
-
-```bash
-IMAGE_NAME=silverblue /tmp/akmods-rpms/ublue-os/nvidia-install.sh
-
-KERNEL_VERSION="$(rpm -q --queryformat='%{VERSION}-%{RELEASE}.%{ARCH}' kernel-core)"
-export DRACUT_NO_XATTR=1
-dracut --no-hostonly --kver "$KERNEL_VERSION" --reproducible --add ostree \
-    -f "/usr/lib/modules/$KERNEL_VERSION/initramfs.img"
-chmod 0600 "/usr/lib/modules/$KERNEL_VERSION/initramfs.img"
-```
-
-The base and akmods images must use the same Fedora release and exact kernel version. This example is for Universal Blue `*-main` images, not bases that already include NVIDIA drivers or use a custom kernel.
-
-Check [akmods hardware support](https://github.com/ublue-os/akmods#nvidia-hardware-support) before choosing a driver variant. With Secure Boot enabled, run `ujust enroll-secure-boot-key` on the installed system and complete enrollment at reboot.
-
-### Step 2c: Changing Names
-
-Change the `IMAGE_NAME` and `REPO_ORGANIZATION` variable inside the `image-template.env`
-
-To commit and push all the files changed and added in step 2 into your Github repository:
-```bash
-git add Containerfile image-template.env cosign.pub
-git commit -m "Initial Setup"
-git push
-```
-Once pushed, go look at the Actions tab on your Github repository's page.  The green checkmark should be showing on the top commit, which means your new image is ready!
-
-## Step 3: Switch to Your Image
-
-From your bootc system, run the following command substituting in your Github username and image name where noted.
-```bash
-sudo bootc switch ghcr.io/<username>/<image_name>
-```
-This should queue your image for the next reboot, which you can do immediately after the command finishes. You have officially set up your custom image! See the following section for an explanation of the important parts of the template for customization.
-
-# Repository Contents
-
-## Containerfile
-
-The [Containerfile](./Containerfile) defines the operations used to customize the selected image.This file is the entrypoint for your image build, and works exactly like a regular podman Containerfile. For reference, please see the [Podman Documentation](https://docs.podman.io/en/latest/Introduction.html).
-
-## build.sh
-
-The [build.sh](./build_files/build.sh) file is called from your Containerfile. It is the best place to install new packages or make any other customization to your system. There are customization examples contained within it for your perusal.
-
-## build.yml
-
-The [build.yml](./.github/workflows/build.yml) Github Actions workflow creates your custom OCI image and publishes it to the Github Container Registry (GHCR). By default, the image name will match the Github repository name.
-
-# Building Disk Images
-
-This template provides an out of the box workflow for creating disk images (ISO, qcow, raw) for your custom OCI image which can be used to directly install onto your machines.
-
-This template provides a way to upload the disk images that is generated from the workflow to a S3 bucket. The disk images will also be available as an artifact from the job, if you wish to use an alternate provider. To upload to S3 we use [rclone](https://rclone.org/) which is able to use [many S3 providers](https://rclone.org/s3/).
-
-## Setting Up ISO Builds
-
-The [build-disk.yml](./.github/workflows/build-disk.yml) Github Actions workflow creates a disk image from your OCI image by utilizing the [bootc-image-builder](https://osbuild.org/docs/bootc/). In order to use this workflow you must complete the following steps:
-
-1. Modify `disk_config/iso.toml` to point to your custom container image before generating an ISO image.
-2. If you changed your image name from the default in `build.yml` then in the `build-disk.yml` file edit the `IMAGE_REGISTRY`, `IMAGE_NAME` and `DEFAULT_TAG` environment variables with the correct values. If you did not make changes, skip this step.
-3. Finally, if you want to upload your disk images to S3 then you will need to add your S3 configuration to the repository's Action secrets. This can be found by going to your repository settings, under `Secrets and Variables` -> `Actions`. You will need to add the following
-  - `S3_PROVIDER` - Must match one of the values from the [supported list](https://rclone.org/s3/)
-  - `S3_BUCKET_NAME` - Your unique bucket name
-  - `S3_ACCESS_KEY_ID` - It is recommended that you make a separate key just for this workflow
-  - `S3_SECRET_ACCESS_KEY` - See above.
-  - `S3_REGION` - The region your bucket lives in. If you do not know then set this value to `auto`.
-  - `S3_ENDPOINT` - This value will be specific to the bucket as well.
-
-Once the workflow is done, you'll find the disk images either in your S3 bucket or as part of the summary under `Artifacts` after the workflow is completed.
-
-# Artifacthub
-
-This template comes with the necessary tooling to index your image on [artifacthub.io](https://artifacthub.io). Use the `artifacthub-repo.yml` file at the root to verify yourself as the publisher. This is important to you for a few reasons:
-
-- The value of artifacthub is it's one place for people to index their custom images, and since we depend on each other to learn, it helps grow the community. 
-- You get to see your pet project listed with the other cool projects in Cloud Native.
-- Since the site puts your README front and center, it's a good way to learn how to write a good README, learn some marketing, finding your audience, etc. 
-
-[Discussion Thread](https://universal-blue.discourse.group/t/listing-your-custom-image-on-artifacthub/6446)
-
-# Justfile Documentation
-
-The `Justfile` contains various commands and configurations for building and managing container images and virtual machine images using Podman and other utilities. It is also used inside Github Actions.
-
-## Required Utilities
-
-Container build:
-- [just](https://just.systems/man/en/introduction.html)
-- [podman](https://docs.podman.io/en/latest)
-- [jq](https://jqlang.org)
-
-These are usually preinstalled on Universal Blue's Bootc Images.
-
-Linting:
-- shfmt
-- shellcheck
-
-## Environment Variables
-
-These are all sourced from the `image-template.env` file.
-
-- `image_name`: The name of the image (default: "image-template").
-- `default_tag`: The default tag for the image (default: "latest").
-- `bib_image`: The Bootc Image Builder (BIB) image (default: "quay.io/centos-bootc/bootc-image-builder:latest").
-
-## Building The Image
-
-All these recipes will work (with default values) without supplying any arguments to them, e.g. `just build`
-
-### `just build`
-
-Builds a container image using Podman.
-
-```bash
-just build $target_image $tag
-```
-
-Arguments:
-- `$target_image`: The tag you want to apply to the image (default: `$image_name`).
-- `$tag`: The tag for the image (default: `$default_tag`).
-
-### Rechunking
-We can flatten the layers of container images to make sure there isn't a single huge layer when your image gets published.
-This does not make your image faster to download, just provides better resumability.
-
-#### `just rechunk`
-Rechunks the existing Image with [chunkah](https://github.com/coreos/chunkah).
-
-```bash
-just rechunk $target_image $tag
-```
-
-#### `just ostree-rechunk` (legacy)
-Rechunks the existing Image with [rpm-ostree](https://coreos.github.io/rpm-ostree/build-chunked-oci/)
-
-```bash
-just ostree-rechunk $target_image $tag
-```
-
-### Switching to the locally built image for testing
-
-The image has to be in the containers-storage owned by root, to be able to rebase to it, see the `_rootful_load_image` recipe.
-
-`sudo just build` and `sudo just rechunk` builds directly as root and allows you to skip the transfer to the root containers-storage.
-
-You can rebase to all the images that are in your containers-storage:
-
-```
-sudo podman image list --filter=label=containers.bootc=1
-```
-
-See [man bootc switch](https://bootc.dev/bootc/man/bootc-switch.8.html) for more info.
-
-```
-sudo bootc switch --transport containers-storage localhost/myimage:latest
-```
-
-and reboot your system!
-
-## Building and Running Virtual Machines and ISOs
-
-The below commands all build QCOW2 images. To produce or use a different type of image, substitute in the command with that type in the place of `qcow2`. The available types are `qcow2`, `iso`, and `raw`.
-
-### `just build-qcow2`
-
-Builds a QCOW2 virtual machine image.
-
-```bash
-just build-qcow2 $target_image $tag
-```
-
-### `just rebuild-qcow2`
-
-Rebuilds a QCOW2 virtual machine image.
-
-```bash
-just rebuild-vm $target_image $tag
-```
-
-### `just run-vm-qcow2`
-
-Runs a virtual machine from a QCOW2 image.
-
-```bash
-just run-vm-qcow2 $target_image $tag
-```
-
-### `just spawn-vm`
-
-Runs a virtual machine using systemd-vmspawn.
-
-```bash
-just spawn-vm rebuild="0" type="qcow2" ram="6G"
-```
-
-## File Management
-
-### `just check`
-
-Checks the syntax of all `.just` files and the `Justfile`.
-
-### `just fix`
-
-Fixes the syntax of all `.just` files and the `Justfile`.
-
-### `just clean`
-
-Cleans the repository by removing build artifacts.
-
-### `just lint`
-
-Runs shell check on all Bash scripts.
-
-### `just format`
-
-Runs shfmt on all Bash scripts.
-
-## Additional resources
-
-For additional driver support, ublue maintains a set of scripts and container images available at [ublue-akmod](https://github.com/ublue-os/akmods). These images include the necessary scripts to install multiple kernel drivers within the container (Nvidia, OpenRazer, Framework...). The documentation provides guidance on how to properly integrate these drivers into your container image.
-
-## Community Examples
-
-These are images derived from this template (or similar enough to this template). Reference them when building your image!
-
-- [m2Giles' OS](https://github.com/m2giles/m2os)
-- [bOS](https://github.com/bsherman/bos)
-- [Homer](https://github.com/bketelsen/homer/)
-- [Amy OS](https://github.com/astrovm/amyos)
-- [VeneOS](https://github.com/Venefilyn/veneos)
+This repository was created from [ublue-os/image-template](https://github.com/ublue-os/image-template). Its README covers the Justfile recipes, local builds, disk images (`build-disk.yml`) and Artifact Hub.
