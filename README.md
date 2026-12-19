@@ -137,7 +137,7 @@ Container images:
 - `quay.io/coreos/chunkah:latest` (rechunking, from the template).
 
 Packages, builder stage only, not shipped:
-- `gcc`, `gcc-c++`, `make`, `elfutils-libelf-devel`, `patch`, `git-core`, `xz`, `zstd`, `kmod`, `jq`, with whatever dependencies dnf resolves. The log prints the exact list.
+- `gcc`, `gcc-c++`, `make`, `binutils`, `elfutils-libelf-devel`, `patch`, `git-core`, `xz`, `zstd`, `kmod`, `jq`, with whatever dependencies dnf resolves. The log prints the exact list.
 - `kernel-devel` for the shipped kernel, only if the base image lacks it. It comes from `ghcr.io/opengamingcollective/kernel-packages-fedora` for OGC kernels, or from the Fedora repos or Koji for Fedora kernels.
 
 Source fetched at build time:
