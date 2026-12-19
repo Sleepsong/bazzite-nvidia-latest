@@ -266,6 +266,26 @@ group "Package and check modules"
 
 STOCK_VERMAGIC="$(modinfo -F vermagic "${STOCK_KOS[0]}")"
 [[ "${STOCK_VERMAGIC}" == "${KVER} "* ]] || die "unexpected stock vermagic: ${STOCK_VERMAGIC}"
+# Uncompressed size of a module without an appended signature: the stock
+# modules carry ublue's signature (struct module_signature, whose last 4 bytes
+# are the big-endian signature length, then a 28-byte magic string).
+payload_size() {
+    local tmp="${WORK}/payload.ko" size sig_len
+    case "$1" in
+        *.xz) xz -dc "$1" > "${tmp}" ;;
+        *.zst) zstd -qdc "$1" > "${tmp}" ;;
+        *.gz) gzip -dc "$1" > "${tmp}" ;;
+        *) cp "$1" "${tmp}" ;;
+    esac
+    size="$(stat -c %s "${tmp}")"
+    if tail -c 28 "${tmp}" | cmp -s - <(printf '~Module signature appended~\n'); then
+        sig_len="$(tail -c 32 "${tmp}" | head -c 4 | od -An -tu4 --endian=big | tr -d ' ')"
+        size=$((size - 28 - 12 - sig_len))
+    fi
+    rm -f "${tmp}"
+    echo "${size}"
+}
+
 MODULES=()
 for stock in "${STOCK_KOS[@]}"; do
     base="$(basename "${stock}")"
@@ -282,7 +302,9 @@ for stock in "${STOCK_KOS[@]}"; do
     dest="${OUT}/rootfs${stock}"
     mkdir -p "$(dirname "${dest}")"
     case "${ext}" in
-        .xz) xz --check=crc32 --lzma2=dict=1MiB -T1 -c "${built}" > "${dest}" ;;
+        # As ublue-os/akmods compresses after signing ("xz -C crc32", default
+        # preset). -T1 keeps the output independent of the runner's CPU count.
+        .xz) xz --check=crc32 -T1 -c "${built}" > "${dest}" ;;
         .zst) zstd -q -T0 -c "${built}" > "${dest}" ;;
         .gz) gzip -9 -n -c "${built}" > "${dest}" ;;
         "") cp "${built}" "${dest}" ;;
@@ -297,12 +319,13 @@ for stock in "${STOCK_KOS[@]}"; do
     [[ "${vermagic}" == "${STOCK_VERMAGIC}" ]] ||
         die "${base}: vermagic '${vermagic}' differs from stock '${STOCK_VERMAGIC}'"
     signer="$(modinfo -F signer "${dest}" || true)"
-    stock_size="$(stat -c %s "${stock}")"
-    size="$(stat -c %s "${dest}")"
-    log "${base}: version ${version}; vermagic ${vermagic}; signer ${signer:-none (Secure Boot is off on the target)}; ${stock_size} -> ${size} bytes"
-    # The fix changes a few lines, so the size should stay close to stock.
-    if ((size * 4 > stock_size * 5 || size * 5 < stock_size * 4)); then
-        echo "::warning::${base} is ${size} bytes; stock is ${stock_size}. Check how it was built and stripped."
+    stock_payload="$(payload_size "${stock}")"
+    payload="$(payload_size "${dest}")"
+    log "${base}: version ${version}; vermagic ${vermagic}; signer ${signer:-none (Secure Boot is off on the target)}"
+    log "${base}: $(stat -c %s "${stock}") -> $(stat -c %s "${dest}") bytes on disk; ${stock_payload} -> ${payload} bytes uncompressed, without signature"
+    # The fix changes a few lines, so the module should stay close to stock.
+    if ((payload * 4 > stock_payload * 5 || payload * 5 < stock_payload * 4)); then
+        echo "::warning::${base} is ${payload} bytes uncompressed; stock is ${stock_payload}. Check how it was built and stripped."
     fi
     MODULES+=("${stock}")
 done
